@@ -4,9 +4,11 @@ A pi provider extension that registers [Mixlayer](https://mixlayer.ai) as a mode
 
 ## What it does
 
-- Fetches the available model list from `https://models.mixlayer.ai/_openrouter/models`.
+- Fetches the available model list from `https://models.mixlayer.ai/v1/models`.
+- Authenticates the model-list request with the saved Mixlayer `/login` API key or `MIXLAYER_API_KEY`.
 - Caches the model list in `~/.pi/agent/mixlayer-models-cache.json` for one hour.
 - Falls back to stale cache if the network request fails.
+- Registers a small built-in fallback model list if no API key or cache exists yet.
 - Registers the models under the `mixlayer` provider with `api: "openai-completions"` and `baseUrl: "https://models.mixlayer.ai/v1"`.
 - On `session_start`, selects `qwen/qwen3.5-397b-a17b` (or `qwen/qwen3.6-35b-a3b` as fallback) as the default model if no model is selected yet.
 

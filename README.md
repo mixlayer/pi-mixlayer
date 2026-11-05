@@ -20,12 +20,12 @@ Select **Use an API key**, then choose **Mixlayer** from the provider list. Ente
 The extension fetches the current model list from:
 
 ```text
-https://models.mixlayer.ai/_openrouter/models
+https://models.mixlayer.ai/v1/models
 ```
 
-It registers the models under the `mixlayer` provider with `baseUrl: "https://models.mixlayer.ai/v1"`. By default, models use Pi's OpenAI-compatible Chat Completions transport.
+The model fetch uses your saved Mixlayer `/login` API key, or `MIXLAYER_API_KEY` when set. It registers the models under the `mixlayer` provider with `baseUrl: "https://models.mixlayer.ai/v1"`. By default, models use Pi's OpenAI-compatible Chat Completions transport.
 
-The model list is cached in `~/.pi/agent/mixlayer-models-cache.json` for one hour to avoid repeated API requests. If the cache has expired and the network request fails, the extension falls back to the stale cache so pi still starts with available models.
+The model list is cached in `~/.pi/agent/mixlayer-models-cache.json` for one hour to avoid repeated API requests. If the cache has expired and the network request fails, the extension falls back to the stale cache so pi still starts with available models. If no API key or cache is available yet, the extension registers a small built-in fallback list so you can still run `/login`.
 
 Run `pi --list-models` to verify the registered models after installation.
 

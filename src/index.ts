@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
+import { AuthStorage, type ExtensionAPI, type ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import {
 	createAssistantMessageEventStream,
 	type Api,
@@ -17,7 +17,7 @@ import { createResponsesWebSocketStreamSimple, type ResponsesWebSocketStatsEvent
 const MIXLAYER_PROVIDER_ID = "mixlayer";
 const MIXLAYER_PROVIDER_NAME = "Mixlayer";
 const MIXLAYER_BASE_URL = "https://models.mixlayer.ai/v1";
-const MIXLAYER_MODELS_URL = "https://models.mixlayer.ai/_openrouter/models";
+const MIXLAYER_MODELS_URL = "https://models.mixlayer.ai/v1/models";
 const MIXLAYER_RESPONSES_SSE_API = "mixlayer-responses-sse";
 const MIXLAYER_RESPONSES_WEBSOCKET_API = "mixlayer-responses-websocket";
 const MIXLAYER_RESPONSES_WEBSOCKET_DELTA_API = "mixlayer-responses-websocket-delta";
@@ -29,6 +29,17 @@ const DEFAULT_CONTEXT_WINDOW = 128000;
 const DEFAULT_MAX_TOKENS = 4096;
 const MODELS_FETCH_TIMEOUT_MS = 10_000;
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+
+const MIXLAYER_FALLBACK_MODELS: MixlayerModel[] = [
+	{ id: "moonshotai/kimi-k2.7-code" },
+	{ id: "qwen/qwen3.5-35b-a3b" },
+	{ id: "qwen/qwen3.6-27b" },
+	{ id: "qwen/qwen3.5-397b-a17b" },
+	{ id: "qwen/qwen3.5-4b-free" },
+	{ id: "qwen/qwen3.6-35b-a3b" },
+	{ id: "qwen/qwen3.5-9b" },
+	{ id: "z-ai/glm-5.2" },
+];
 
 const MIXLAYER_TRANSPORTS = [
 	"chat-completions",
@@ -364,7 +375,11 @@ async function writeCache(models: MixlayerModel[]): Promise<void> {
 	}
 }
 
-async function fetchModels(): Promise<MixlayerModel[]> {
+async function getMixlayerApiKey(): Promise<string | undefined> {
+	return AuthStorage.create().getApiKey(MIXLAYER_PROVIDER_ID, { includeFallback: false });
+}
+
+async function fetchModels(apiKey: string): Promise<MixlayerModel[]> {
 	const controller = new AbortController();
 	const timeout = setTimeout(() => {
 		controller.abort();
@@ -374,7 +389,13 @@ async function fetchModels(): Promise<MixlayerModel[]> {
 	}
 
 	try {
-		const response = await fetch(MIXLAYER_MODELS_URL, { signal: controller.signal });
+		const response = await fetch(MIXLAYER_MODELS_URL, {
+			headers: {
+				Accept: "application/json",
+				Authorization: `Bearer ${apiKey}`,
+			},
+			signal: controller.signal,
+		});
 		if (!response.ok) {
 			throw new Error(`Failed to fetch Mixlayer models: ${response.status} ${response.statusText}`);
 		}
@@ -397,8 +418,17 @@ async function fetchModelsWithCache(): Promise<MixlayerModel[]> {
 		return cached;
 	}
 
+	const apiKey = await getMixlayerApiKey();
+	if (!apiKey) {
+		const stale = await readCache(true);
+		if (stale && stale.length > 0) {
+			return stale;
+		}
+		return MIXLAYER_FALLBACK_MODELS;
+	}
+
 	try {
-		const models = await fetchModels();
+		const models = await fetchModels(apiKey);
 		await writeCache(models);
 		return models;
 	} catch (error) {

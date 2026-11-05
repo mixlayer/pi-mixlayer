@@ -18,6 +18,8 @@ Built against pi 1.5.0. `@earendil-works/pi-ai` and `@earendil-works/pi-coding-a
 
 The Responses transports receive a branded `TranscriptContext`, not a raw `Context`: the system prompt and tools come from `getCurrentSystemPrompt()` and `getCurrentTools()` over `context.messages`.
 
+Cached `responses-websocket-delta` sockets keep the Node event loop alive, so `index.ts` calls `closeAllWebSocketSessions()` from `session_shutdown`. Keep that handler when adding session-scoped resources.
+
 ## Layout
 
 ```

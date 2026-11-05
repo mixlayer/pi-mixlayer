@@ -604,6 +604,19 @@ function scheduleSessionWebSocketExpiry(sessionId: string, entry: WebSocketSessi
 	unrefTimer(entry.idleTimer);
 }
 
+/**
+ * Close every cached session socket and clear the delta bookkeeping. Cached sockets keep the
+ * event loop alive, so the extension calls this from `session_shutdown`; without it a
+ * `responses-websocket-delta` run finishes its reply and then never exits.
+ */
+export function closeAllWebSocketSessions(): void {
+	for (const [sessionId, entry] of [...websocketSessionCache]) {
+		closeSessionEntry(sessionId, entry);
+	}
+	websocketSessionCache.clear();
+	deltaDisabledSessions.clear();
+}
+
 async function connectWebSocket(url: string, headers: Record<string, string>, signal: AbortSignal | undefined, connectTimeoutMs: number): Promise<WebSocketLike> {
 	const WebSocketCtor = await getWebSocketConstructor();
 	return new Promise((resolve, reject) => {

@@ -12,7 +12,11 @@ import { streamSimple as streamSimpleOpenAIResponses } from "@earendil-works/pi-
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { createResponsesWebSocketStreamSimple, type ResponsesWebSocketStatsEvent } from "./responses-websocket.js";
+import {
+	closeAllWebSocketSessions,
+	createResponsesWebSocketStreamSimple,
+	type ResponsesWebSocketStatsEvent,
+} from "./responses-websocket.js";
 
 const MIXLAYER_PROVIDER_ID = "mixlayer";
 const MIXLAYER_PROVIDER_NAME = "Mixlayer";
@@ -819,6 +823,12 @@ export default async function mixlayerExtension(pi: ExtensionAPI): Promise<void>
 
 			ctx.ui.notify(formatMixlayerStats(stats, transport), "info");
 		},
+	});
+
+	pi.on("session_shutdown", () => {
+		// Cached delta sockets keep the event loop alive, so a print-mode run would
+		// otherwise print its answer and never exit.
+		closeAllWebSocketSessions();
 	});
 
 	pi.on("session_start", async (_event, ctx) => {

@@ -12,6 +12,12 @@ A pi provider extension that registers [Mixlayer](https://mixlayer.ai) as a mode
 - Registers the models under the `mixlayer` provider with `api: "openai-completions"` and `baseUrl: "https://models.mixlayer.ai/v1"`.
 - On `session_start`, selects `qwen/qwen3.5-397b-a17b` (or `qwen/qwen3.6-35b-a3b` as fallback) as the default model if no model is selected yet.
 
+## Host compatibility
+
+Built against pi 1.5.0. `@earendil-works/pi-ai` and `@earendil-works/pi-coding-agent` are peer dependencies pinned to `*`, so pi supplies the runtime copies; do not move them back into `dependencies`.
+
+The Responses transports receive a branded `TranscriptContext`, not a raw `Context`: the system prompt and tools come from `getCurrentSystemPrompt()` and `getCurrentTools()` over `context.messages`.
+
 ## Layout
 
 ```

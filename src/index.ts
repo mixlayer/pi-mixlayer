@@ -1,14 +1,14 @@
-import { AuthStorage, type ExtensionAPI, type ProviderModelConfig } from "@earendil-works/pi-coding-agent";
+import { readStoredCredential, type ExtensionAPI, type ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import {
 	createAssistantMessageEventStream,
 	type Api,
 	type AssistantMessage,
 	type AssistantMessageEventStream,
-	type Context,
 	type Model,
 	type SimpleStreamOptions,
-	streamSimpleOpenAIResponses,
+	type TranscriptContext,
 } from "@earendil-works/pi-ai";
+import { streamSimple as streamSimpleOpenAIResponses } from "@earendil-works/pi-ai/api/openai-responses";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -376,7 +376,17 @@ async function writeCache(models: MixlayerModel[]): Promise<void> {
 }
 
 async function getMixlayerApiKey(): Promise<string | undefined> {
-	return AuthStorage.create().getApiKey(MIXLAYER_PROVIDER_ID, { includeFallback: false });
+	const envKey = process.env.MIXLAYER_API_KEY;
+	if (envKey && envKey.length > 0) {
+		return envKey;
+	}
+
+	const credential = readStoredCredential(MIXLAYER_PROVIDER_ID);
+	if (credential?.type !== "api_key") {
+		return undefined;
+	}
+
+	return credential.key;
 }
 
 async function fetchModels(apiKey: string): Promise<MixlayerModel[]> {
@@ -568,7 +578,7 @@ function toProviderModel(model: MixlayerModel, transport: MixlayerTransport): Pr
 		compat: {
 			supportsDeveloperRole: false,
 			// Mixlayer rejects the underscore-containing `session_id` header.
-			sendSessionIdHeader: false,
+			sessionAffinityFormat: "openai-nosession",
 			// Mixlayer rejects `prompt_cache_retention` as an unknown parameter.
 			supportsLongCacheRetention: false,
 		},
@@ -624,7 +634,7 @@ function selectDefaultModel(models: ProviderModelConfig[]): ProviderModelConfig 
 }
 
 function createResponsesSseStreamSimple() {
-	return (model: Model<Api>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream => {
+	return (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream => {
 		return streamSimpleOpenAIResponses(model as Model<"openai-responses">, context, {
 			...options,
 			async onPayload(payload, payloadModel) {
@@ -636,7 +646,7 @@ function createResponsesSseStreamSimple() {
 }
 
 function createNotImplementedStreamSimple(transport: MixlayerTransport) {
-	return (_model: Model<Api>, _context: Context, _options?: SimpleStreamOptions): AssistantMessageEventStream => {
+	return (_model: Model<Api>, _context: TranscriptContext, _options?: SimpleStreamOptions): AssistantMessageEventStream => {
 		const stream = createAssistantMessageEventStream();
 		(async () => {
 			const output: AssistantMessage = {

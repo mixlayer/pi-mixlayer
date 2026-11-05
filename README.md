@@ -2,6 +2,8 @@
 
 Registers Mixlayer as a pi provider using Mixlayer's OpenAI-compatible APIs.
 
+Requires pi 1.5.0 or newer. The extension declares `@earendil-works/pi-ai` and `@earendil-works/pi-coding-agent` as peer dependencies, so it runs against the copies bundled with pi instead of installing its own.
+
 ## Usage
 
 ```bash

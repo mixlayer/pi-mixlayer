@@ -1,10 +1,12 @@
 import {
 	clampThinkingLevel,
 	createAssistantMessageEventStream,
+	getCurrentSystemPrompt,
+	getCurrentTools,
+	normalizeContext,
 	type Api,
 	type AssistantMessage,
 	type AssistantMessageEventStream,
-	type Context,
 	type ImageContent,
 	type Message,
 	type Model,
@@ -12,6 +14,7 @@ import {
 	type TextContent,
 	type Tool,
 	type ToolCall,
+	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { processResponsesStream } from "@earendil-works/pi-ai/api/openai-responses-shared";
 
@@ -28,7 +31,16 @@ type PayloadSanitizer = (payload: unknown) => unknown;
 
 interface ResponsesWebSocketStreamOptions {
 	delta?: boolean;
+	onStats?: (event: ResponsesWebSocketStatsEvent) => void;
 }
+
+type ResponsesWebSocketRequestKind = "full" | "delta";
+
+export type ResponsesWebSocketStatsEvent =
+	| { type: "stream_started"; deltaEnabled: boolean; cacheable: boolean; deltaDisabled: boolean; sessionId?: string }
+	| { type: "request_started"; requestKind: ResponsesWebSocketRequestKind; retry: boolean }
+	| { type: "request_finished"; requestKind: ResponsesWebSocketRequestKind; retry: boolean; ok: boolean; recoverable: boolean }
+	| { type: "delta_disabled"; sessionId: string };
 
 interface WebSocketLike {
 	readonly readyState?: number;
@@ -306,11 +318,12 @@ function parseTextSignature(signature: string | undefined): { id: string; phase?
 	return { id: signature };
 }
 
-function convertResponsesMessages<TApi extends Api>(model: Model<TApi>, context: Context): unknown[] {
+function convertResponsesMessages<TApi extends Api>(model: Model<TApi>, context: TranscriptContext): unknown[] {
 	const messages: unknown[] = [];
-	if (context.systemPrompt) {
+	const systemPrompt = getCurrentSystemPrompt(context.messages);
+	if (systemPrompt.length > 0) {
 		const role = model.reasoning ? "developer" : "system";
-		messages.push({ role, content: sanitizeSurrogates(context.systemPrompt) });
+		messages.push({ role, content: sanitizeSurrogates(systemPrompt) });
 	}
 
 	let msgIndex = 0;
@@ -423,7 +436,7 @@ function convertResponsesTools(tools: Tool[]): unknown[] {
 	}));
 }
 
-function buildResponsesWebSocketPayload<TApi extends Api>(model: Model<TApi>, context: Context, options?: SimpleStreamOptions): ResponsesPayload {
+function buildResponsesWebSocketPayload<TApi extends Api>(model: Model<TApi>, context: TranscriptContext, options?: SimpleStreamOptions): ResponsesPayload {
 	const cacheRetention = resolveCacheRetention(options?.cacheRetention);
 	const payload: ResponsesPayload = {
 		model: model.id,
@@ -441,8 +454,9 @@ function buildResponsesWebSocketPayload<TApi extends Api>(model: Model<TApi>, co
 	if (serviceTier !== undefined) {
 		payload.service_tier = serviceTier;
 	}
-	if (context.tools && context.tools.length > 0) {
-		payload.tools = convertResponsesTools(context.tools);
+	const tools = getCurrentTools(context.messages);
+	if (tools.length > 0) {
+		payload.tools = convertResponsesTools(tools);
 	}
 	if (model.reasoning) {
 		const clampedReasoning = options?.reasoning ? clampThinkingLevel(model, options.reasoning) : undefined;
@@ -588,6 +602,19 @@ function scheduleSessionWebSocketExpiry(sessionId: string, entry: WebSocketSessi
 		closeSessionEntry(sessionId, entry);
 	}, SESSION_WEBSOCKET_CACHE_TTL_MS);
 	unrefTimer(entry.idleTimer);
+}
+
+/**
+ * Close every cached session socket and clear the delta bookkeeping. Cached sockets keep the
+ * event loop alive, so the extension calls this from `session_shutdown`; without it a
+ * `responses-websocket-delta` run finishes its reply and then never exits.
+ */
+export function closeAllWebSocketSessions(): void {
+	for (const [sessionId, entry] of [...websocketSessionCache]) {
+		closeSessionEntry(sessionId, entry);
+	}
+	websocketSessionCache.clear();
+	deltaDisabledSessions.clear();
 }
 
 async function connectWebSocket(url: string, headers: Record<string, string>, signal: AbortSignal | undefined, connectTimeoutMs: number): Promise<WebSocketLike> {
@@ -919,7 +946,7 @@ function buildDeltaRequestBody(currentBody: ResponsesPayload, continuation: WebS
 }
 
 function buildAssistantResponseItems<TApi extends Api>(model: Model<TApi>, output: AssistantMessage): unknown[] {
-	return convertResponsesMessages(model, { messages: [output] }).filter((item) => {
+	return convertResponsesMessages(model, normalizeContext({ messages: [output] })).filter((item) => {
 		return !(item && typeof item === "object" && "type" in item && item.type === "function_call_output");
 	});
 }
@@ -947,6 +974,14 @@ function updateContinuation<TApi extends Api>(
 function isRecoverableDeltaError(error: unknown): boolean {
 	const message = error instanceof Error ? error.message : String(error);
 	return /previous_response|previous_response_id|unsupported_parameter/i.test(message);
+}
+
+function emitWebSocketStats(streamOptions: ResponsesWebSocketStreamOptions, event: ResponsesWebSocketStatsEvent): void {
+	try {
+		streamOptions.onStats?.(event);
+	} catch {
+		// Stats must never affect request handling.
+	}
 }
 
 function stripStreamingScratch(output: AssistantMessage): void {
@@ -986,7 +1021,7 @@ async function sendResponsesWebSocketRequest<TApi extends Api>(
 }
 
 export function createResponsesWebSocketStreamSimple(sanitizePayload: PayloadSanitizer, streamOptions: ResponsesWebSocketStreamOptions = {}) {
-	return (model: Model<Api>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream => {
+	return (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions): AssistantMessageEventStream => {
 		const stream = createAssistantMessageEventStream();
 		void (async () => {
 			const output = createEmptyAssistantMessage(model);
@@ -1010,7 +1045,9 @@ export function createResponsesWebSocketStreamSimple(sanitizePayload: PayloadSan
 				const idleTimeoutMs = normalizeTimeoutMs(options?.timeoutMs);
 				const sessionId = options?.sessionId;
 				const deltaEnabled = streamOptions.delta === true;
-				const cacheable = deltaEnabled && !!sessionId && !deltaDisabledSessions.has(sessionId);
+				const deltaDisabled = !!sessionId && deltaDisabledSessions.has(sessionId);
+				const cacheable = deltaEnabled && !!sessionId && !deltaDisabled;
+				emitWebSocketStats(streamOptions, { type: "stream_started", deltaEnabled, cacheable, deltaDisabled, sessionId });
 				lease = await acquireWebSocket(
 					resolveResponsesWebSocketUrl(model.baseUrl),
 					buildWebSocketHeaders(model, apiKey, options),
@@ -1021,19 +1058,32 @@ export function createResponsesWebSocketStreamSimple(sanitizePayload: PayloadSan
 				);
 
 				let requestBody = cacheable ? buildDeltaRequestBody(fullRequestBody, lease.entry?.continuation) : undefined;
-				let sentDelta = requestBody !== undefined;
+				let requestKind: ResponsesWebSocketRequestKind = requestBody !== undefined ? "delta" : "full";
 				requestBody ??= fullRequestBody;
+
+				const sendTrackedRequest = async (body: ResponsesPayload, kind: ResponsesWebSocketRequestKind, retry: boolean) => {
+					emitWebSocketStats(streamOptions, { type: "request_started", requestKind: kind, retry });
+					try {
+						await sendResponsesWebSocketRequest(lease!.socket, body, output, stream, model, options, idleTimeoutMs);
+						emitWebSocketStats(streamOptions, { type: "request_finished", requestKind: kind, retry, ok: true, recoverable: false });
+					} catch (error) {
+						const recoverable = kind === "delta" && output.content.length === 0 && isRecoverableDeltaError(error);
+						emitWebSocketStats(streamOptions, { type: "request_finished", requestKind: kind, retry, ok: false, recoverable });
+						throw error;
+					}
+				};
 
 				stream.push({ type: "start", partial: output });
 				try {
-					await sendResponsesWebSocketRequest(lease.socket, requestBody, output, stream, model, options, idleTimeoutMs);
+					await sendTrackedRequest(requestBody, requestKind, false);
 				} catch (error) {
-					if (!sentDelta || output.content.length > 0 || !isRecoverableDeltaError(error)) {
+					if (requestKind !== "delta" || output.content.length > 0 || !isRecoverableDeltaError(error)) {
 						throw error;
 					}
 
 					if (sessionId) {
 						deltaDisabledSessions.add(sessionId);
+						emitWebSocketStats(streamOptions, { type: "delta_disabled", sessionId });
 					}
 					if (lease.entry) {
 						lease.entry.continuation = undefined;
@@ -1048,9 +1098,9 @@ export function createResponsesWebSocketStreamSimple(sanitizePayload: PayloadSan
 						connectTimeoutMs,
 						false,
 					);
-					sentDelta = false;
+					requestKind = "full";
 					requestBody = fullRequestBody;
-					await sendResponsesWebSocketRequest(lease.socket, requestBody, output, stream, model, options, idleTimeoutMs);
+					await sendTrackedRequest(requestBody, requestKind, true);
 				}
 
 				if (options?.signal?.aborted) {

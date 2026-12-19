@@ -2,6 +2,8 @@
 
 Registers Mixlayer as a pi provider using Mixlayer's OpenAI-compatible APIs.
 
+Requires pi 1.5.0 or newer. The extension declares `@earendil-works/pi-ai` and `@earendil-works/pi-coding-agent` as peer dependencies, so it runs against the copies bundled with pi instead of installing its own.
+
 ## Usage
 
 ```bash
@@ -20,12 +22,12 @@ Select **Use an API key**, then choose **Mixlayer** from the provider list. Ente
 The extension fetches the current model list from:
 
 ```text
-https://models.mixlayer.ai/_openrouter/models
+https://models.mixlayer.ai/v1/models
 ```
 
-It registers the models under the `mixlayer` provider with `baseUrl: "https://models.mixlayer.ai/v1"`. By default, models use Pi's OpenAI-compatible Chat Completions transport.
+The model fetch uses your saved Mixlayer `/login` API key, or `MIXLAYER_API_KEY` when set. It registers the models under the `mixlayer` provider with `baseUrl: "https://models.mixlayer.ai/v1"`. By default, models use Pi's OpenAI-compatible Chat Completions transport.
 
-The model list is cached in `~/.pi/agent/mixlayer-models-cache.json` for one hour to avoid repeated API requests. If the cache has expired and the network request fails, the extension falls back to the stale cache so pi still starts with available models.
+The model list is cached in `~/.pi/agent/mixlayer-models-cache.json` for one hour to avoid repeated API requests. If the cache has expired and the network request fails, the extension falls back to the stale cache so pi still starts with available models. If no API key or cache is available yet, the extension registers a small built-in fallback list so you can still run `/login`.
 
 Run `pi --list-models` to verify the registered models after installation.
 
@@ -63,6 +65,22 @@ For a persistent setting inside Pi:
 Then reload extensions or restart Pi for the new transport to take effect. Run `/mixlayer-transport` with no argument to show the current configured transport.
 
 The Responses transports strip Mixlayer-incompatible request fields before sending and disable Pi's `session_id` request header, which Mixlayer rejects. They still send `x-client-request-id` for request affinity. The `responses-websocket` transport sends the full conversation context each turn. The `responses-websocket-delta` transport first builds the full request, then sends a delta only when the current request is an exact append-only continuation of the cached previous request and response.
+
+## Stats Counters
+
+Run this inside Pi to print in-memory Mixlayer counters for the current extension process:
+
+```text
+/mixlayer-stats
+```
+
+The output includes Mixlayer turn counts, logical provider request counts, HTTP response status counts, and WebSocket full/delta request attempts. `delta_requests` and `delta_hit_rate` show whether the WebSocket delta path is being used.
+
+Reset counters with:
+
+```text
+/mixlayer-stats reset
+```
 
 ## Debug Logging
 

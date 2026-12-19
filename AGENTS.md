@@ -5,10 +5,12 @@ A pi provider extension that registers [Mixlayer](https://mixlayer.ai) as a mode
 ## What it does
 
 - Fetches the available model list from `https://models.mixlayer.ai/v1/models`.
-- Authenticates the model-list request with the saved Mixlayer `/login` API key or `MIXLAYER_API_KEY`.
-- Caches the model list in `~/.pi/agent/mixlayer-models-cache.json` for one hour.
-- Falls back to stale cache if the network request fails.
-- Registers a small built-in fallback model list if no API key or cache exists yet.
+- Authenticates the model-list request with the saved Mixlayer `/login` API key or `MIXLAYER_API_KEY`. The list is per account; without a key the endpoint returns a public list, which is registered until login.
+- Caches the model list in `~/.pi/agent/mixlayer-models-cache.json` for one hour, scoped to the key id from `sk_mxl_<id>_<secret>` (a truncated SHA-256 for other key formats, `anonymous` without a key). Bump `CACHE_VERSION` when the cached shape changes.
+- Falls back to that account's stale cache if the network request fails, and to `MIXLAYER_DEFAULT_MODEL_IDS` when offline before login.
+- Implements the provider `refreshModels` hook, which pi calls after `/login` and on catalog refreshes (interactive startup, `/model`), so a new key's models appear without a restart.
+- Skips models whose metadata says they cannot output text or call tools.
+- Maps each model's `context_length`, `max_output_tokens`, `architecture.input_modalities`, `pricing`, and `reasoning.supported_efforts` onto pi's model config. Efforts become a `thinkingLevelMap` (`none` ↔ pi's `off`; unadvertised levels map to `null` so pi hides and clamps them).
 - Registers the models under the `mixlayer` provider with `api: "openai-completions"` and `baseUrl: "https://models.mixlayer.ai/v1"`.
 - On `session_start`, selects `qwen/qwen3.5-397b-a17b` (or `qwen/qwen3.6-35b-a3b` as fallback) as the default model if no model is selected yet.
 
@@ -38,6 +40,7 @@ Cached `responses-websocket-delta` sockets keep the Node event loop alive, so `i
 ```bash
 npm run build   # Compile src/ into dist/
 npm run check   # Type-check without emitting files
+npm test        # Build, then run test/*.test.mjs with node --test
 npm run clean   # Remove dist/
 ```
 

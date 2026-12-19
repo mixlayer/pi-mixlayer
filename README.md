@@ -25,9 +25,11 @@ The extension fetches the current model list from:
 https://models.mixlayer.ai/v1/models
 ```
 
-The model fetch uses your saved Mixlayer `/login` API key, or `MIXLAYER_API_KEY` when set. It registers the models under the `mixlayer` provider with `baseUrl: "https://models.mixlayer.ai/v1"`. By default, models use Pi's OpenAI-compatible Chat Completions transport.
+The model fetch uses your saved Mixlayer `/login` API key, or `MIXLAYER_API_KEY` when set. The list depends on your account: before you log in, the extension registers the public model list, and after `/login` Pi refreshes it to your account's models without a restart. It registers the models under the `mixlayer` provider with `baseUrl: "https://models.mixlayer.ai/v1"`. By default, models use Pi's OpenAI-compatible Chat Completions transport.
 
-The model list is cached in `~/.pi/agent/mixlayer-models-cache.json` for one hour to avoid repeated API requests. If the cache has expired and the network request fails, the extension falls back to the stale cache so pi still starts with available models. If no API key or cache is available yet, the extension registers a small built-in fallback list so you can still run `/login`.
+Each model's context window, max output tokens, image input support, pricing, and reasoning efforts come from that endpoint. Pi's thinking selector only offers the levels a model advertises (Mixlayer's `none` is Pi's `off`), and a requested level the model lacks is clamped to the nearest one it supports.
+
+The model list is cached per account in `~/.pi/agent/mixlayer-models-cache.json` for one hour. If the cache has expired and the network request fails, the extension falls back to the stale cache so Pi still starts with available models. If you are offline before logging in, it registers the default models so you can still run `/login`.
 
 Run `pi --list-models` to verify the registered models after installation.
 

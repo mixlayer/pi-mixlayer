@@ -6,9 +6,12 @@ import {
 	type AssistantMessageEventStream,
 	type Model,
 	type SimpleStreamOptions,
+	type ThinkingLevelMap,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { streamSimple as streamSimpleOpenAIResponses } from "@earendil-works/pi-ai/api/openai-responses";
+import { MODEL_THINKING_LEVELS } from "@earendil-works/pi-ai/providers/model-schema";
+import { createHash } from "node:crypto";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -33,17 +36,11 @@ const DEFAULT_CONTEXT_WINDOW = 128000;
 const DEFAULT_MAX_TOKENS = 4096;
 const MODELS_FETCH_TIMEOUT_MS = 10_000;
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+// Bump when CachedModels or MixlayerModel changes shape; caches written with another version are ignored.
+const CACHE_VERSION = 2;
 
-const MIXLAYER_FALLBACK_MODELS: MixlayerModel[] = [
-	{ id: "moonshotai/kimi-k2.7-code" },
-	{ id: "qwen/qwen3.5-35b-a3b" },
-	{ id: "qwen/qwen3.6-27b" },
-	{ id: "qwen/qwen3.5-397b-a17b" },
-	{ id: "qwen/qwen3.5-4b-free" },
-	{ id: "qwen/qwen3.6-35b-a3b" },
-	{ id: "qwen/qwen3.5-9b" },
-	{ id: "z-ai/glm-5.2" },
-];
+// Only used before login with no network and no cache, so Mixlayer still shows up in /login.
+const MIXLAYER_FALLBACK_MODELS: MixlayerModel[] = MIXLAYER_DEFAULT_MODEL_IDS.map((id) => ({ id }));
 
 const MIXLAYER_TRANSPORTS = [
 	"chat-completions",
@@ -55,6 +52,9 @@ const MIXLAYER_TRANSPORTS = [
 type MixlayerTransport = (typeof MIXLAYER_TRANSPORTS)[number];
 
 interface CachedModels {
+	version: number;
+	/** The account the list belongs to, from getCacheAccount(). */
+	account: string;
 	fetchedAt: string;
 	models: MixlayerModel[];
 }
@@ -63,19 +63,25 @@ interface MixlayerModelsResponse {
 	data: MixlayerModel[];
 }
 
+/** The subset of a /v1/models entry the extension uses, in the API's own shape so the cache can be re-parsed. */
 interface MixlayerModel {
 	id: string;
-	name?: string;
-	input_modalities?: string[];
 	context_length?: number;
-	max_output_length?: number;
+	max_output_tokens?: number;
+	architecture?: {
+		input_modalities?: string[];
+		output_modalities?: string[];
+	};
+	supported_parameters?: string[];
+	reasoning?: {
+		supported_efforts?: string[];
+	};
 	pricing?: {
 		prompt?: string;
 		completion?: string;
 		input_cache_read?: string;
 		input_cache_write?: string;
 	};
-	supported_features?: string[];
 }
 
 interface PiSettings {
@@ -313,18 +319,23 @@ function parseModel(value: unknown): MixlayerModel | undefined {
 		return undefined;
 	}
 
+	const architecture = isRecord(value.architecture) ? value.architecture : undefined;
+	const reasoning = isRecord(value.reasoning) ? value.reasoning : undefined;
 	return {
 		id: value.id,
-		name: typeof value.name === "string" ? value.name : undefined,
-		input_modalities: parseStringArray(value.input_modalities),
 		context_length: parseNumber(value.context_length),
-		max_output_length: parseNumber(value.max_output_length),
+		max_output_tokens: parseNumber(value.max_output_tokens),
+		architecture: architecture && {
+			input_modalities: parseStringArray(architecture.input_modalities),
+			output_modalities: parseStringArray(architecture.output_modalities),
+		},
+		supported_parameters: parseStringArray(value.supported_parameters),
+		reasoning: reasoning && { supported_efforts: parseStringArray(reasoning.supported_efforts) },
 		pricing: parsePricing(value.pricing),
-		supported_features: parseStringArray(value.supported_features),
 	};
 }
 
-function parseModelsResponse(payload: unknown): MixlayerModelsResponse {
+export function parseModelsResponse(payload: unknown): MixlayerModelsResponse {
 	if (!isRecord(payload) || !Array.isArray(payload.data)) {
 		throw new Error("Mixlayer models response did not contain a data array.");
 	}
@@ -349,11 +360,31 @@ function getSettingsPath(): string {
 	return join(getAgentDir(), "mixlayer-settings.json");
 }
 
-async function readCache(skipTTL = false): Promise<MixlayerModel[] | undefined> {
+// Mixlayer keys look like sk_mxl_<id>_<secret>; the id is not secret and survives secret rotation.
+const MIXLAYER_KEY_ID_PATTERN = /^sk_mxl_([A-Za-z0-9]+)_./;
+
+/**
+ * /v1/models returns a different list per account (and a public list without a key), so the cache is
+ * scoped to the key: its id, or a truncated hash for keys in another format. The secret is never written.
+ */
+function getCacheAccount(apiKey: string | undefined): string {
+	if (!apiKey) {
+		return "anonymous";
+	}
+	return MIXLAYER_KEY_ID_PATTERN.exec(apiKey)?.[1] ?? createHash("sha256").update(apiKey).digest("hex").slice(0, 16);
+}
+
+async function readCache(account: string, skipTTL = false): Promise<MixlayerModel[] | undefined> {
 	try {
 		const raw = await readFile(getCachePath(), "utf8");
 		const parsed: unknown = JSON.parse(raw);
-		if (!isRecord(parsed) || typeof parsed.fetchedAt !== "string" || !Array.isArray(parsed.models)) {
+		if (
+			!isRecord(parsed) ||
+			parsed.version !== CACHE_VERSION ||
+			parsed.account !== account ||
+			typeof parsed.fetchedAt !== "string" ||
+			!Array.isArray(parsed.models)
+		) {
 			return undefined;
 		}
 
@@ -368,11 +399,11 @@ async function readCache(skipTTL = false): Promise<MixlayerModel[] | undefined> 
 	}
 }
 
-async function writeCache(models: MixlayerModel[]): Promise<void> {
+async function writeCache(account: string, models: MixlayerModel[]): Promise<void> {
 	try {
 		const cachePath = getCachePath();
 		await mkdir(join(cachePath, ".."), { recursive: true });
-		const cache: CachedModels = { fetchedAt: new Date().toISOString(), models };
+		const cache: CachedModels = { version: CACHE_VERSION, account, fetchedAt: new Date().toISOString(), models };
 		await writeFile(cachePath, JSON.stringify(cache), "utf8");
 	} catch {
 		// Cache write failures are non-fatal.
@@ -393,7 +424,7 @@ async function getMixlayerApiKey(): Promise<string | undefined> {
 	return credential.key;
 }
 
-async function fetchModels(apiKey: string): Promise<MixlayerModel[]> {
+async function fetchModels(apiKey: string | undefined): Promise<MixlayerModel[]> {
 	const controller = new AbortController();
 	const timeout = setTimeout(() => {
 		controller.abort();
@@ -406,7 +437,7 @@ async function fetchModels(apiKey: string): Promise<MixlayerModel[]> {
 		const response = await fetch(MIXLAYER_MODELS_URL, {
 			headers: {
 				Accept: "application/json",
-				Authorization: `Bearer ${apiKey}`,
+				...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
 			},
 			signal: controller.signal,
 		});
@@ -426,29 +457,28 @@ async function fetchModels(apiKey: string): Promise<MixlayerModel[]> {
 	}
 }
 
-async function fetchModelsWithCache(): Promise<MixlayerModel[]> {
-	const cached = await readCache();
+/**
+ * The model list for the key's account, or the public list without a key: a fresh cache entry, else the
+ * network, else a stale cache entry. Without a key it ends at the built-in list so /login works offline.
+ */
+async function loadModels(apiKey: string | undefined, force = false): Promise<MixlayerModel[]> {
+	const account = getCacheAccount(apiKey);
+	const cached = force ? undefined : await readCache(account);
 	if (cached && cached.length > 0) {
 		return cached;
 	}
 
-	const apiKey = await getMixlayerApiKey();
-	if (!apiKey) {
-		const stale = await readCache(true);
+	try {
+		const models = await fetchModels(apiKey);
+		await writeCache(account, models);
+		return models;
+	} catch (error) {
+		const stale = await readCache(account, true);
 		if (stale && stale.length > 0) {
 			return stale;
 		}
-		return MIXLAYER_FALLBACK_MODELS;
-	}
-
-	try {
-		const models = await fetchModels(apiKey);
-		await writeCache(models);
-		return models;
-	} catch (error) {
-		const stale = await readCache(true);
-		if (stale && stale.length > 0) {
-			return stale;
+		if (!apiKey) {
+			return MIXLAYER_FALLBACK_MODELS;
 		}
 		throw error;
 	}
@@ -537,6 +567,28 @@ function mapInputModalities(inputModalities: string[] | undefined): ("text" | "i
 	return Array.from(input);
 }
 
+function supportsReasoning(model: MixlayerModel): boolean {
+	const efforts = model.reasoning?.supported_efforts;
+	if (efforts && efforts.length > 0) {
+		return efforts.some((effort) => effort !== "none");
+	}
+	return model.supported_parameters?.includes("reasoning") ?? false;
+}
+
+/**
+ * Maps every pi thinking level to the Mixlayer effort of the same name ("none" for off), or to null when
+ * the model does not advertise it. pi hides null levels in its selector and clamps requests to the nearest
+ * supported one; a null `off` means the model cannot disable reasoning.
+ */
+function toThinkingLevelMap(efforts: string[]): ThinkingLevelMap {
+	const map: ThinkingLevelMap = {};
+	for (const level of MODEL_THINKING_LEVELS) {
+		const effort = level === "off" ? "none" : level;
+		map[level] = efforts.includes(effort) ? effort : null;
+	}
+	return map;
+}
+
 function toProviderApi(transport: MixlayerTransport): Api {
 	switch (transport) {
 		case "chat-completions":
@@ -550,12 +602,15 @@ function toProviderApi(transport: MixlayerTransport): Api {
 	}
 }
 
-function toProviderModel(model: MixlayerModel, transport: MixlayerTransport): ProviderModelConfig {
+export function toProviderModel(model: MixlayerModel, transport: MixlayerTransport): ProviderModelConfig {
+	const reasoning = supportsReasoning(model);
+	const efforts = model.reasoning?.supported_efforts;
 	const base = {
 		id: model.id,
-		name: model.name ?? model.id,
-		reasoning: model.supported_features?.includes("reasoning") ?? false,
-		input: mapInputModalities(model.input_modalities),
+		name: model.id,
+		reasoning,
+		...(reasoning && efforts && efforts.length > 0 ? { thinkingLevelMap: toThinkingLevelMap(efforts) } : {}),
+		input: mapInputModalities(model.architecture?.input_modalities),
 		cost: {
 			input: pricePerMillion(model.pricing?.prompt),
 			output: pricePerMillion(model.pricing?.completion),
@@ -563,7 +618,8 @@ function toProviderModel(model: MixlayerModel, transport: MixlayerTransport): Pr
 			cacheWrite: pricePerMillion(model.pricing?.input_cache_write),
 		},
 		contextWindow: model.context_length ?? DEFAULT_CONTEXT_WINDOW,
-		maxTokens: model.max_output_length ?? DEFAULT_MAX_TOKENS,
+		// pi clamps this to the room left in the context window per request.
+		maxTokens: model.max_output_tokens ?? DEFAULT_MAX_TOKENS,
 	};
 
 	if (transport === "chat-completions") {
@@ -587,6 +643,17 @@ function toProviderModel(model: MixlayerModel, transport: MixlayerTransport): Pr
 			supportsLongCacheRetention: false,
 		},
 	};
+}
+
+/** pi renders text and sends tools on every turn, so skip models that advertise otherwise. Missing metadata passes. */
+function isAgentCapable(model: MixlayerModel): boolean {
+	const outputs = model.architecture?.output_modalities;
+	const parameters = model.supported_parameters;
+	return (outputs === undefined || outputs.includes("text")) && (parameters === undefined || parameters.includes("tools"));
+}
+
+function toProviderModels(models: MixlayerModel[], transport: MixlayerTransport): ProviderModelConfig[] {
+	return models.filter(isAgentCapable).map((model) => toProviderModel(model, transport));
 }
 
 function sanitizeMixlayerResponsesPayload(payload: unknown): unknown {
@@ -627,7 +694,7 @@ function isMixlayerResponsesApi(api: Api | undefined): boolean {
 	);
 }
 
-function selectDefaultModel(models: ProviderModelConfig[]): ProviderModelConfig {
+function selectDefaultModel(models: ProviderModelConfig[]): ProviderModelConfig | undefined {
 	for (const modelId of MIXLAYER_DEFAULT_MODEL_IDS) {
 		const model = models.find((candidate) => candidate.id === modelId);
 		if (model) {
@@ -683,12 +750,10 @@ export default async function mixlayerExtension(pi: ExtensionAPI): Promise<void>
 	const onWebSocketStats = (event: ResponsesWebSocketStatsEvent) => {
 		recordWebSocketStats(stats, event);
 	};
-	const mixlayerModels = await fetchModelsWithCache();
-
 	const settings = await readSettings();
 	const transport = resolveTransport(settings);
 
-	const models = mixlayerModels.map((model) => toProviderModel(model, transport));
+	let models = toProviderModels(await loadModels(await getMixlayerApiKey()), transport);
 	const defaultModel = selectDefaultModel(models);
 
 	const providerConfig: Parameters<ExtensionAPI["registerProvider"]>[1] = {
@@ -697,6 +762,15 @@ export default async function mixlayerExtension(pi: ExtensionAPI): Promise<void>
 		apiKey: "$MIXLAYER_API_KEY",
 		api: toProviderApi(transport),
 		models,
+		// pi calls this after /login and on catalog refreshes (interactive startup, /model), with the current credential.
+		async refreshModels(context) {
+			if (context.allowNetwork) {
+				const apiKey = context.credential?.type === "api_key" ? context.credential.key : await getMixlayerApiKey();
+				models = toProviderModels(await loadModels(apiKey, context.force), transport);
+			}
+			// Without network pi is restoring its catalog: keep the latest list, not the one from load time.
+			return models;
+		},
 	};
 
 	if (transport === "responses-sse") {
@@ -832,7 +906,7 @@ export default async function mixlayerExtension(pi: ExtensionAPI): Promise<void>
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
-		if (ctx.model) {
+		if (ctx.model || !defaultModel) {
 			return;
 		}
 
